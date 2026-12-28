@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Descarga un video o una playlist de YouTube a MP3 con portada."""
+
 import argparse
 import re
 import shutil
@@ -21,7 +22,11 @@ def detectar_tipo(url: str) -> tuple[str, str]:
         url = "https://" + url
     partes = urlparse(url)
     host = (partes.hostname or "").lower()
-    if host != "youtu.be" and host != "youtube.com" and not host.endswith(".youtube.com"):
+    if (
+        host != "youtu.be"
+        and host != "youtube.com"
+        and not host.endswith(".youtube.com")
+    ):
         raise ValueError("La URL no es de YouTube.")
 
     params = parse_qs(partes.query)
@@ -40,6 +45,32 @@ def detectar_tipo(url: str) -> tuple[str, str]:
     raise ValueError("No encontré un video ni una playlist en la URL.")
 
 
+# "Clientes" de YouTube a probar en orden (None = el predeterminado)
+CLIENTES = (None, "IOS", "MWEB", "WEB", "TV", "ANDROID", "VISION_OS")
+
+
+def bajar_audio(url: str, carpeta: str):
+    """Prueba cada cliente hasta que uno entregue el audio completo."""
+    ultimo_error = None
+    for cliente in CLIENTES:
+        nombre = cliente or "predeterminado"
+        try:
+            extra = {"client": cliente} if cliente else {}
+            yt = YouTube(url, on_progress_callback=on_progress, **extra)
+            stream = mejor_audio(yt)
+            print(f"  Fuente: {stream.audio_codec} {stream.abr} (cliente {nombre})")
+            # Nombre distinto por cliente: no reutilizar archivos a medias
+            origen = stream.download(
+                output_path=carpeta, filename=f"audio_{nombre}.{stream.subtype}"
+            )
+            print()
+            return yt, origen
+        except Exception as e:
+            ultimo_error = e
+            print(f"\n  Falló el cliente {nombre}: {e}")
+    raise RuntimeError(f"Ningún cliente funcionó. Último error: {ultimo_error}")
+
+
 def limpiar_nombre(texto: str) -> str:
     texto = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", texto).strip(" .")
     # Límite en bytes: ext4 admite 255 por nombre
@@ -51,15 +82,20 @@ def mejor_audio(yt: YouTube):
     if not streams:
         raise RuntimeError("No hay pistas de audio disponibles.")
     # Primero la pista original (no doblada), después el mayor bitrate
-    return max(streams, key=lambda s: (
-        bool(getattr(s, "is_default_audio_track", False)),
-        int(re.sub(r"\D", "", s.abr or "") or 0),
-    ))
+    return max(
+        streams,
+        key=lambda s: (
+            bool(getattr(s, "is_default_audio_track", False)),
+            int(re.sub(r"\D", "", s.abr or "") or 0),
+        ),
+    )
 
 
 def ffmpeg(*args) -> None:
-    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                    *map(str, args)], check=True)
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *map(str, args)],
+        check=True,
+    )
 
 
 def obtener_portada(yt: YouTube, tmp: Path) -> bytes | None:
@@ -93,22 +129,18 @@ def etiquetar(mp3: Path, yt: YouTube, portada, album=None, pista=None) -> None:
 
 
 def descargar(url: str, carpeta: Path, album=None, pista=None) -> None:
-    yt = YouTube(url, on_progress_callback=on_progress)
-
     # El ID en el nombre permite reanudar sin repetir ni sobrescribir
-    existente = next(carpeta.glob(f"*[[]{yt.video_id}[]].mp3"), None)
+    video_id = url.split("v=")[-1].split("&")[0]
+    existente = next(carpeta.glob(f"*[[]{video_id}[]].mp3"), None)
     if existente:
         print(f"  Ya existe: {existente.name}")
         return
 
-    print(f"  {yt.title}")
-    final = carpeta / f"{limpiar_nombre(yt.title)} [{yt.video_id}].mp3"
     with tempfile.TemporaryDirectory(dir=carpeta, prefix=".tmp_") as d:
         tmp = Path(d)
-        stream = mejor_audio(yt)
-        print(f"  Fuente: {stream.audio_codec} {stream.abr}")
-        origen = stream.download(output_path=d, filename=f"audio.{stream.subtype}")
-        print()
+        yt, origen = bajar_audio(url, d)
+        print(f"  {yt.title}")
+        final = carpeta / f"{limpiar_nombre(yt.title)} [{yt.video_id}].mp3"
         mp3 = tmp / "salida.mp3"
         ffmpeg("-i", origen, "-vn", "-c:a", "libmp3lame", "-b:a", "320k", mp3)
         portada = obtener_portada(yt, tmp)
@@ -121,8 +153,11 @@ def descargar(url: str, carpeta: Path, album=None, pista=None) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="YouTube a MP3 (video o playlist)")
     ap.add_argument("url", nargs="?", help="URL del video o de la playlist")
-    ap.add_argument("--solo", action="store_true",
-                    help="bajar solo el video aunque la URL incluya una playlist")
+    ap.add_argument(
+        "--solo",
+        action="store_true",
+        help="bajar solo el video aunque la URL incluya una playlist",
+    )
     args = ap.parse_args()
 
     if not shutil.which("ffmpeg"):
